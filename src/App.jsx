@@ -865,7 +865,7 @@ export default function App() {
     let si=0;setStep(L.loading_steps[0]);
     const iv=setInterval(()=>{si=(si+1)%L.loading_steps.length;setStep(L.loading_steps[si]);},1800);
     try{
-      // 🎯 FIX EXPERT n°1 : 64 candidats (4 anneaux × 16 points) au lieu de 24
+      // 🎯 V2 FIX : 64 candidats (4 anneaux × 16 points) — la couverture géographique reste large
       const candidates=ringPoints(lat,lon,radius,16);
       const all=[{lat,lon,direction:"—"},...candidates];
       const weather=await fetchWeatherBatch(all);
@@ -880,9 +880,9 @@ export default function App() {
       });
       const home=enriched[0];setOriginWx({...home,name});
 
-      // 🎯 FIX EXPERT n°2 : on garde 24 meilleurs candidats (au lieu de 10)
-      // → marge confortable face aux points en mer / sans nom reconnu
-      const topCandidates = enriched.slice(1).sort((a,b)=>b.score-a.score).slice(0,24);
+      // 🎯 V2 FIX : 15 candidats reverse-geocoded (au lieu de 24) pour réduire la latence Photon
+      // Calcul : 15 × ~2s en parallèle ≈ 8-12 secondes au lieu de 50+ secondes
+      const topCandidates = enriched.slice(1).sort((a,b)=>b.score-a.score).slice(0,15);
 
       // Résolution des noms via Photon en parallèle
       const enrichedWithNames = await Promise.all(topCandidates.map(async(p)=>{
@@ -891,24 +891,13 @@ export default function App() {
         return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
       }));
 
-      // 🎯 FIX EXPERT n°3 : Filtre intelligent en 3 niveaux (au lieu du filtre brutal qui jetait tout sans nom)
-      // Niveau 1 : vrai nom → accepté
-      // Niveau 2 : pas de nom MAIS score > 80 → accepté avec label "Zone naturelle"
-      // Niveau 3 : pas de nom + score moyen → jeté
-      const naturalLabels={fr:"Zone naturelle",en:"Natural area",es:"Zona natural",de:"Naturgebiet",pt:"Área natural",it:"Area naturale",nl:"Natuurgebied",ja:"自然エリア",ko:"자연 지역",hi:"प्राकृतिक क्षेत्र",ar:"منطقة طبيعية",id:"Area alami"};
-      const acceptedResults=[];
-      for(const r of enrichedWithNames){
-        if(r.hasRealName){
-          acceptedResults.push(r);
-        } else if(r.score>=80){
-          const label=naturalLabels[lang]||naturalLabels.en;
-          acceptedResults.push({...r,placeName:`${label} · ${Math.round(r.dist)}km ${r.direction}`});
-        }
-      }
+      // 🎯 V2 FIX CRITIQUE : SUPPRESSION du fallback "Zone naturelle"
+      // Cause du bug v1 : à 100km en mer tropicale, tous les points sans nom avaient score>80
+      // → la liste finale était polluée par 20 "Zone naturelle" qui écrasaient les vraies villes
+      // Solution v2 : on garde UNIQUEMENT les points avec un VRAI nom de ville reconnu par Photon
+      const acceptedResults = enrichedWithNames.filter(r => r.hasRealName);
 
-      // 🎯 FIX EXPERT n°4 : Déduplication plus fine (nom complet + coords arrondies à 2km)
-      // Avant : "Sainte-Anne Gpe" et "Sainte-Anne Mtq" fusionnés à tort (bug homonymes worldwide)
-      // Après : déduplication par nom complet + position GPS arrondie à 0.02° (≈ 2km)
+      // Déduplication : par nom complet + coords arrondies à 2km (évite les homonymes worldwide)
       const seenKeys = new Map();
       for (const r of acceptedResults) {
         const coordKey=`${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
@@ -920,13 +909,13 @@ export default function App() {
         }
       }
 
-      // Top 20 destinations finales (au lieu de 5) pour une vraie richesse worldwide
+      // Top 10 destinations finales (réduit de 20 à 10 pour éviter le scroll infini et garder la qualité)
       const finalTop = Array.from(seenKeys.values())
         .sort((a,b)=>b.score-a.score)
-        .slice(0,20);
+        .slice(0,10);
 
-      // 🩺 Log de diagnostic pour vérifier le fix pendant les tests (visible dans la console Chrome F12)
-      console.log(`[Aeria] r=${radius}km : ${candidates.length} candidats, ${topCandidates.length} top-scorés, ${enrichedWithNames.filter(r=>r.hasRealName).length} avec nom, ${finalTop.length} finales`);
+      // 🩺 Log de diagnostic V2 (visible dans la console Chrome F12)
+      console.log(`[Aeria V2] r=${radius}km : ${candidates.length} candidats météo, ${topCandidates.length} top-scorés, ${enrichedWithNames.filter(r=>r.hasRealName).length} avec vrai nom, ${finalTop.length} finales`);
 
       clearInterval(iv);setResults(finalTop);setLoading(false);
     }catch(e){
