@@ -659,14 +659,23 @@ const weatherInfo = (code, L) => {
 // ═══════════════════════════════════════════════════════════════
 // GEO + WEATHER HELPERS
 // ═══════════════════════════════════════════════════════════════
-const ringPoints=(lat,lon,radiusKm,count=16)=>{
-  const pts=[],R=6371,dirs=["N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSO","SO","OSO","O","ONO","NO","NNO"];
-  for(let i=0;i<count;i++){
-    const bearing=(i*360)/count,br=(bearing*Math.PI)/180;
-    const latR=(lat*Math.PI)/180,lonR=(lon*Math.PI)/180,dr=radiusKm/R;
-    const lat2=Math.asin(Math.sin(latR)*Math.cos(dr)+Math.cos(latR)*Math.sin(dr)*Math.cos(br));
-    const lon2=lonR+Math.atan2(Math.sin(br)*Math.sin(dr)*Math.cos(latR),Math.cos(dr)-Math.sin(latR)*Math.sin(lat2));
-    pts.push({lat:(lat2*180)/Math.PI,lon:(lon2*180)/Math.PI,bearing,direction:dirs[i]});
+// 🎯 FIX EXPERT n°1 : Scan en 4 anneaux concentriques au lieu d'un seul cercle
+// Ratios : 100%, 75%, 60%, 45% du rayon demandé → 64 points au total (au lieu de 24)
+// Cela multiplie par 2,7 la couverture géographique et permet de toucher
+// des villes habitées même quand la majorité des points périphériques tombent en mer
+const ringPoints=(lat,lon,radiusKm,pointsPerRing=16)=>{
+  const pts=[],R=6371;
+  const dirs=["N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSO","SO","OSO","O","ONO","NO","NNO"];
+  const ringRatios=[1.0, 0.75, 0.60, 0.45];
+  for(const ratio of ringRatios){
+    const r=radiusKm*ratio;
+    for(let i=0;i<pointsPerRing;i++){
+      const bearing=(i*360)/pointsPerRing,br=(bearing*Math.PI)/180;
+      const latR=(lat*Math.PI)/180,lonR=(lon*Math.PI)/180,dr=r/R;
+      const lat2=Math.asin(Math.sin(latR)*Math.cos(dr)+Math.cos(latR)*Math.sin(dr)*Math.cos(br));
+      const lon2=lonR+Math.atan2(Math.sin(br)*Math.sin(dr)*Math.cos(latR),Math.cos(dr)-Math.sin(latR)*Math.sin(lat2));
+      pts.push({lat:(lat2*180)/Math.PI,lon:(lon2*180)/Math.PI,bearing,direction:dirs[i],ringRatio:ratio});
+    }
   }
   return pts;
 };
@@ -856,8 +865,8 @@ export default function App() {
     let si=0;setStep(L.loading_steps[0]);
     const iv=setInterval(()=>{si=(si+1)%L.loading_steps.length;setStep(L.loading_steps[si]);},1800);
     try{
-      // 🎯 Génère 24 points en cercle (plus que 16 pour avoir plus de chances de toucher des villes)
-      const candidates=ringPoints(lat,lon,radius,24);
+      // 🎯 FIX EXPERT n°1 : 64 candidats (4 anneaux × 16 points) au lieu de 24
+      const candidates=ringPoints(lat,lon,radius,16);
       const all=[{lat,lon,direction:"—"},...candidates];
       const weather=await fetchWeatherBatch(all);
       const enriched=weather.map((w,i)=>{
@@ -871,32 +880,53 @@ export default function App() {
       });
       const home=enriched[0];setOriginWx({...home,name});
 
-      // 🎯 Prendre les 10 MEILLEURS candidats (par score météo) pour leur chercher un nom
-      // (on en demande plus que 5 car certains seront déduplicqués ou sans nom)
-      const topCandidates = enriched.slice(1).sort((a,b)=>b.score-a.score).slice(0,10);
+      // 🎯 FIX EXPERT n°2 : on garde 24 meilleurs candidats (au lieu de 10)
+      // → marge confortable face aux points en mer / sans nom reconnu
+      const topCandidates = enriched.slice(1).sort((a,b)=>b.score-a.score).slice(0,24);
 
-      // Résoudre les noms via Photon en parallèle
+      // Résolution des noms via Photon en parallèle
       const enrichedWithNames = await Promise.all(topCandidates.map(async(p)=>{
         const[placeName,elev]=await Promise.all([reverseGeocode(p.lat,p.lon,lang),fetchElevation(p.lat,p.lon)]);
         const terrain=inferTerrain(elev,lang);
         return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
       }));
 
-      // 🎯 DÉDUPLICATION : si plusieurs points pointent vers la même ville, on garde le meilleur score
-      const seenCities = new Map();
-      for (const r of enrichedWithNames) {
-        if (!r.hasRealName) continue;
-        const cityKey = r.placeName.toLowerCase().split(',')[0].trim();
-        const existing = seenCities.get(cityKey);
-        if (!existing || r.score > existing.score) {
-          seenCities.set(cityKey, r);
+      // 🎯 FIX EXPERT n°3 : Filtre intelligent en 3 niveaux (au lieu du filtre brutal qui jetait tout sans nom)
+      // Niveau 1 : vrai nom → accepté
+      // Niveau 2 : pas de nom MAIS score > 80 → accepté avec label "Zone naturelle"
+      // Niveau 3 : pas de nom + score moyen → jeté
+      const naturalLabels={fr:"Zone naturelle",en:"Natural area",es:"Zona natural",de:"Naturgebiet",pt:"Área natural",it:"Area naturale",nl:"Natuurgebied",ja:"自然エリア",ko:"자연 지역",hi:"प्राकृतिक क्षेत्र",ar:"منطقة طبيعية",id:"Area alami"};
+      const acceptedResults=[];
+      for(const r of enrichedWithNames){
+        if(r.hasRealName){
+          acceptedResults.push(r);
+        } else if(r.score>=80){
+          const label=naturalLabels[lang]||naturalLabels.en;
+          acceptedResults.push({...r,placeName:`${label} · ${Math.round(r.dist)}km ${r.direction}`});
         }
       }
 
-      // Top 5 villes uniques par score décroissant
-      const finalTop = Array.from(seenCities.values())
+      // 🎯 FIX EXPERT n°4 : Déduplication plus fine (nom complet + coords arrondies à 2km)
+      // Avant : "Sainte-Anne Gpe" et "Sainte-Anne Mtq" fusionnés à tort (bug homonymes worldwide)
+      // Après : déduplication par nom complet + position GPS arrondie à 0.02° (≈ 2km)
+      const seenKeys = new Map();
+      for (const r of acceptedResults) {
+        const coordKey=`${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
+        const nameKey=(r.placeName||"").toLowerCase().trim();
+        const dedupKey=`${nameKey}|${coordKey}`;
+        const existing=seenKeys.get(dedupKey);
+        if (!existing || r.score > existing.score) {
+          seenKeys.set(dedupKey, r);
+        }
+      }
+
+      // Top 20 destinations finales (au lieu de 5) pour une vraie richesse worldwide
+      const finalTop = Array.from(seenKeys.values())
         .sort((a,b)=>b.score-a.score)
-        .slice(0,5);
+        .slice(0,20);
+
+      // 🩺 Log de diagnostic pour vérifier le fix pendant les tests (visible dans la console Chrome F12)
+      console.log(`[Aeria] r=${radius}km : ${candidates.length} candidats, ${topCandidates.length} top-scorés, ${enrichedWithNames.filter(r=>r.hasRealName).length} avec nom, ${finalTop.length} finales`);
 
       clearInterval(iv);setResults(finalTop);setLoading(false);
     }catch(e){
