@@ -695,20 +695,34 @@ const reverseGeocode = async (lat, lon, lang = "fr") => {
     if (cached) return cached === "__NULL__" ? null : cached;
   } catch {}
 
-  // Helper interne : extraire un nom de ville propre d'un feature Photon
+  // 🎯 V3 FIX TOP 5% : BLACKLIST au lieu de whitelist
+  // Cause racine identifiée : la whitelist V2 rejetait des lieux 100% valides
+  // (péninsules, quartiers, archipels, lieux-dits) → 1 seul résultat aux gros rayons
+  // Solution worldwide : on accepte TOUT lieu avec un vrai nom, sauf ce qui est explicitement trop générique
   const extractCityName = (props) => {
     const p = props || {};
     const osmKey = p.osm_key || "";
     const osmValue = p.osm_value || "";
-
-    // PRIORITÉ : les lieux habités (place + city/town/village/etc.)
-    const isPopulatedPlace = osmKey === "place" && 
-      ["city","town","village","hamlet","municipality","suburb","district","island","islet"].includes(osmValue);
-
-    if (!isPopulatedPlace) return null;
-
     const name = p.name || "";
-    if (!name) return null;
+
+    // Sans nom propre → on ne peut rien afficher
+    if (!name || name.length < 2) return null;
+
+    // BLACKLIST : éléments trop génériques pour être une destination
+    // - country/continent : "France" tout seul, pas utile pour une sortie
+    // - state/region : "Caraïbes", "Île-de-France" trop large
+    // - boundary : limites administratives sans valeur
+    const tooGenericValues = ["country", "continent", "state", "region", "county"];
+    if (tooGenericValues.includes(osmValue)) return null;
+    if (osmKey === "boundary") return null;
+
+    // Tout le reste avec un nom propre est accepté :
+    // - place: city, town, village, hamlet, suburb, neighbourhood, district, island, islet, archipelago, locality, isolated_dwelling, farm
+    // - natural: peak, cape, peninsula, bay, beach (souvent des destinations touristiques nommées)
+    // - tourism: attraction, viewpoint (lieux nommés à visiter)
+    // - leisure: park, nature_reserve, beach_resort
+    // - amenity: marketplace (centres-villes vivants)
+    // Cela couvre les besoins worldwide : Tokyo (district), Cap-Vert (islet), Guadeloupe (péninsule), etc.
 
     const region = p.state || p.country || "";
     return name + (region ? ", " + region : "");
@@ -726,29 +740,11 @@ const reverseGeocode = async (lat, lon, lang = "fr") => {
     const d = await r.json();
 
     if (d && Array.isArray(d.features) && d.features.length > 0) {
-      // Pass 1 : chercher la ville HABITÉE la plus proche (priorité aux vrais lieux habités)
+      // V3 : un seul Pass suffit, le filtre extractCityName étant déjà permissif
+      // On itère sur les features (déjà triés par proximité par Photon) et on prend le 1er valide
       for (const f of d.features) {
         const result = extractCityName(f.properties);
         if (result) {
-          try { localStorage.setItem(cacheKey, result); } catch {}
-          return result;
-        }
-      }
-
-      // Pass 2 : si aucun lieu habité, on accepte n'importe quel feature avec un nom propre
-      // mais on EXCLUT les pays/régions seuls (trop génériques)
-      for (const f of d.features) {
-        const p = f.properties || {};
-        const osmKey = p.osm_key || "";
-        const name = p.name || "";
-
-        // Exclure les pays/régions/continents seuls (trop génériques)
-        if (["country","state","region","continent"].includes(p.osm_value)) continue;
-        if (osmKey === "boundary") continue;
-
-        if (name && name.length > 1) {
-          const region = p.state || p.country || "";
-          const result = name + (region ? ", " + region : "");
           try { localStorage.setItem(cacheKey, result); } catch {}
           return result;
         }
@@ -880,9 +876,35 @@ export default function App() {
       });
       const home=enriched[0];setOriginWx({...home,name});
 
-      // 🎯 V2 FIX : 15 candidats reverse-geocoded (au lieu de 24) pour réduire la latence Photon
-      // Calcul : 15 × ~2s en parallèle ≈ 8-12 secondes au lieu de 50+ secondes
-      const topCandidates = enriched.slice(1).sort((a,b)=>b.score-a.score).slice(0,15);
+      // 🎯 V3 FIX TOP 5% : Sélection avec DIVERSIFICATION GÉOGRAPHIQUE
+      // V2 prenait les 15 meilleurs scores → souvent tous regroupés au même endroit (en mer tropicale par ex.)
+      // V3 garantit une couverture spatiale : on prend les meilleurs scores en s'assurant de couvrir 
+      // un maximum de directions différentes autour de l'utilisateur
+      const sortedByScore = enriched.slice(1).sort((a,b)=>b.score-a.score);
+      
+      // Phase 1 : prendre le MEILLEUR point de chaque direction (16 directions max)
+      // Cela garantit qu'on a au moins 1 candidat par secteur de l'horizon
+      const bestPerDirection = new Map();
+      for (const p of sortedByScore) {
+        if (!bestPerDirection.has(p.direction)) {
+          bestPerDirection.set(p.direction, p);
+        }
+      }
+      const diversified = Array.from(bestPerDirection.values());
+      
+      // Phase 2 : compléter avec les meilleurs scores restants jusqu'à 25 candidats
+      // (25 vs 15 en V2 : on a de la marge pour compenser les points en mer sans nom)
+      const TARGET_CANDIDATES = 25;
+      const alreadyPicked = new Set(diversified.map(p => `${p.lat},${p.lon}`));
+      for (const p of sortedByScore) {
+        if (diversified.length >= TARGET_CANDIDATES) break;
+        const key = `${p.lat},${p.lon}`;
+        if (!alreadyPicked.has(key)) {
+          diversified.push(p);
+          alreadyPicked.add(key);
+        }
+      }
+      const topCandidates = diversified;
 
       // Résolution des noms via Photon en parallèle
       const enrichedWithNames = await Promise.all(topCandidates.map(async(p)=>{
@@ -891,10 +913,8 @@ export default function App() {
         return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
       }));
 
-      // 🎯 V2 FIX CRITIQUE : SUPPRESSION du fallback "Zone naturelle"
-      // Cause du bug v1 : à 100km en mer tropicale, tous les points sans nom avaient score>80
-      // → la liste finale était polluée par 20 "Zone naturelle" qui écrasaient les vraies villes
-      // Solution v2 : on garde UNIQUEMENT les points avec un VRAI nom de ville reconnu par Photon
+      // V3 : filtre principal — uniquement les vrais noms (le filtre extractCityName étant maintenant 
+      // beaucoup plus permissif, on récupère péninsules, quartiers, îlets, etc.)
       const acceptedResults = enrichedWithNames.filter(r => r.hasRealName);
 
       // Déduplication : par nom complet + coords arrondies à 2km (évite les homonymes worldwide)
@@ -909,13 +929,52 @@ export default function App() {
         }
       }
 
-      // Top 10 destinations finales (réduit de 20 à 10 pour éviter le scroll infini et garder la qualité)
-      const finalTop = Array.from(seenKeys.values())
+      let finalTop = Array.from(seenKeys.values())
         .sort((a,b)=>b.score-a.score)
         .slice(0,10);
 
-      // 🩺 Log de diagnostic V2 (visible dans la console Chrome F12)
-      console.log(`[Aeria V2] r=${radius}km : ${candidates.length} candidats météo, ${topCandidates.length} top-scorés, ${enrichedWithNames.filter(r=>r.hasRealName).length} avec vrai nom, ${finalTop.length} finales`);
+      // 🎯 V3 FIX TOP 5% : FILET DE SÉCURITÉ — garantir un MINIMUM de 3 destinations
+      // Si Photon échoue trop souvent (zone isolée en mer, désert, etc.), on élargit la recherche
+      // en allant chercher MORE candidats (jusqu'à 40) avant d'abandonner
+      const MIN_DESTINATIONS = 3;
+      if (finalTop.length < MIN_DESTINATIONS) {
+        console.warn(`[Aeria V3] Seulement ${finalTop.length} destinations trouvées, élargissement à 40 candidats...`);
+        
+        // Récupérer les candidats supplémentaires non encore essayés
+        const alreadyTriedCoords = new Set(topCandidates.map(p => `${p.lat},${p.lon}`));
+        const extraCandidates = sortedByScore
+          .filter(p => !alreadyTriedCoords.has(`${p.lat},${p.lon}`))
+          .slice(0, 15); // 15 candidats supplémentaires (total : 40 essais max)
+        
+        if (extraCandidates.length > 0) {
+          const extraEnriched = await Promise.all(extraCandidates.map(async(p)=>{
+            const[placeName,elev]=await Promise.all([reverseGeocode(p.lat,p.lon,lang),fetchElevation(p.lat,p.lon)]);
+            const terrain=inferTerrain(elev,lang);
+            return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
+          }));
+          
+          // Ajouter les nouveaux résultats valides au pool de déduplication
+          for (const r of extraEnriched) {
+            if (r.hasRealName) {
+              const coordKey=`${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
+              const nameKey=(r.placeName||"").toLowerCase().trim();
+              const dedupKey=`${nameKey}|${coordKey}`;
+              const existing=seenKeys.get(dedupKey);
+              if (!existing || r.score > existing.score) {
+                seenKeys.set(dedupKey, r);
+              }
+            }
+          }
+          
+          // Recalculer le top final avec les nouveaux résultats
+          finalTop = Array.from(seenKeys.values())
+            .sort((a,b)=>b.score-a.score)
+            .slice(0,10);
+        }
+      }
+
+      // 🩺 Log de diagnostic V3 (visible dans la console Chrome F12)
+      console.log(`[Aeria V3] r=${radius}km : ${candidates.length} candidats météo, ${topCandidates.length} essayés (diversifiés), ${acceptedResults.length} avec vrai nom, ${finalTop.length} finales`);
 
       clearInterval(iv);setResults(finalTop);setLoading(false);
     }catch(e){
