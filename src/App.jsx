@@ -861,7 +861,12 @@ export default function App() {
     let si=0;setStep(L.loading_steps[0]);
     const iv=setInterval(()=>{si=(si+1)%L.loading_steps.length;setStep(L.loading_steps[si]);},1800);
     try{
-      // 🎯 V2 FIX : 64 candidats (4 anneaux × 16 points) — la couverture géographique reste large
+      // 🎯 V4 ARCHITECTURE PROGRESSIVE TOP 5%
+      // Problème V3 : 25 appels Photon en parallèle → bottleneck → 30-50s d'attente
+      // Solution V4 : affichage PROGRESSIF en 3 phases (comme Google Maps)
+      // L'utilisateur voit du contenu en 3-5s au lieu d'attendre 30-50s pour TOUT
+      
+      // ═══ PHASE 1 : Météo origine + scoring (1-2s) ═══
       const candidates=ringPoints(lat,lon,radius,16);
       const all=[{lat,lon,direction:"—"},...candidates];
       const weather=await fetchWeatherBatch(all);
@@ -876,14 +881,8 @@ export default function App() {
       });
       const home=enriched[0];setOriginWx({...home,name});
 
-      // 🎯 V3 FIX TOP 5% : Sélection avec DIVERSIFICATION GÉOGRAPHIQUE
-      // V2 prenait les 15 meilleurs scores → souvent tous regroupés au même endroit (en mer tropicale par ex.)
-      // V3 garantit une couverture spatiale : on prend les meilleurs scores en s'assurant de couvrir 
-      // un maximum de directions différentes autour de l'utilisateur
+      // Diversification géographique (héritée de V3 — c'est bon, on garde)
       const sortedByScore = enriched.slice(1).sort((a,b)=>b.score-a.score);
-      
-      // Phase 1 : prendre le MEILLEUR point de chaque direction (16 directions max)
-      // Cela garantit qu'on a au moins 1 candidat par secteur de l'horizon
       const bestPerDirection = new Map();
       for (const p of sortedByScore) {
         if (!bestPerDirection.has(p.direction)) {
@@ -891,92 +890,88 @@ export default function App() {
         }
       }
       const diversified = Array.from(bestPerDirection.values());
+
+      // 🎯 V4 KEY : on SÉPARE en 2 vagues au lieu de 1 grosse
+      // Vague 1 = 8 candidats (les 8 meilleurs diversifiés) → affichage rapide
+      // Vague 2 = 12 candidats restants → complément en arrière-plan
+      const WAVE_1_SIZE = 8;
+      const WAVE_2_SIZE = 12;
       
-      // Phase 2 : compléter avec les meilleurs scores restants jusqu'à 25 candidats
-      // (25 vs 15 en V2 : on a de la marge pour compenser les points en mer sans nom)
-      const TARGET_CANDIDATES = 25;
-      const alreadyPicked = new Set(diversified.map(p => `${p.lat},${p.lon}`));
+      const wave1Candidates = diversified.slice(0, WAVE_1_SIZE);
+      // Compléter vague 2 avec les meilleurs scores restants
+      const alreadyPickedW1 = new Set(wave1Candidates.map(p => `${p.lat},${p.lon}`));
+      const wave2Candidates = [];
+      // D'abord le reste des diversifiés
+      for (const p of diversified.slice(WAVE_1_SIZE)) {
+        wave2Candidates.push(p);
+        alreadyPickedW1.add(`${p.lat},${p.lon}`);
+      }
+      // Puis compléter avec les meilleurs scores restants
       for (const p of sortedByScore) {
-        if (diversified.length >= TARGET_CANDIDATES) break;
-        const key = `${p.lat},${p.lon}`;
-        if (!alreadyPicked.has(key)) {
-          diversified.push(p);
-          alreadyPicked.add(key);
-        }
-      }
-      const topCandidates = diversified;
-
-      // Résolution des noms via Photon en parallèle
-      const enrichedWithNames = await Promise.all(topCandidates.map(async(p)=>{
-        const[placeName,elev]=await Promise.all([reverseGeocode(p.lat,p.lon,lang),fetchElevation(p.lat,p.lon)]);
-        const terrain=inferTerrain(elev,lang);
-        return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
-      }));
-
-      // V3 : filtre principal — uniquement les vrais noms (le filtre extractCityName étant maintenant 
-      // beaucoup plus permissif, on récupère péninsules, quartiers, îlets, etc.)
-      const acceptedResults = enrichedWithNames.filter(r => r.hasRealName);
-
-      // Déduplication : par nom complet + coords arrondies à 2km (évite les homonymes worldwide)
-      const seenKeys = new Map();
-      for (const r of acceptedResults) {
-        const coordKey=`${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
-        const nameKey=(r.placeName||"").toLowerCase().trim();
-        const dedupKey=`${nameKey}|${coordKey}`;
-        const existing=seenKeys.get(dedupKey);
-        if (!existing || r.score > existing.score) {
-          seenKeys.set(dedupKey, r);
+        if (wave2Candidates.length >= WAVE_2_SIZE) break;
+        if (!alreadyPickedW1.has(`${p.lat},${p.lon}`)) {
+          wave2Candidates.push(p);
+          alreadyPickedW1.add(`${p.lat},${p.lon}`);
         }
       }
 
-      let finalTop = Array.from(seenKeys.values())
-        .sort((a,b)=>b.score-a.score)
-        .slice(0,10);
+      // Helper : enrichir un candidat avec son nom (Photon) et son terrain (élévation)
+      const enrichOne = async (p) => {
+        const [placeName, elev] = await Promise.all([
+          reverseGeocode(p.lat, p.lon, lang),
+          fetchElevation(p.lat, p.lon)
+        ]);
+        const terrain = inferTerrain(elev, lang);
+        return { ...p, placeName: placeName || null, terrain, hasRealName: !!placeName };
+      };
 
-      // 🎯 V3 FIX TOP 5% : FILET DE SÉCURITÉ — garantir un MINIMUM de 3 destinations
-      // Si Photon échoue trop souvent (zone isolée en mer, désert, etc.), on élargit la recherche
-      // en allant chercher MORE candidats (jusqu'à 40) avant d'abandonner
-      const MIN_DESTINATIONS = 3;
-      if (finalTop.length < MIN_DESTINATIONS) {
-        console.warn(`[Aeria V3] Seulement ${finalTop.length} destinations trouvées, élargissement à 40 candidats...`);
-        
-        // Récupérer les candidats supplémentaires non encore essayés
-        const alreadyTriedCoords = new Set(topCandidates.map(p => `${p.lat},${p.lon}`));
-        const extraCandidates = sortedByScore
-          .filter(p => !alreadyTriedCoords.has(`${p.lat},${p.lon}`))
-          .slice(0, 15); // 15 candidats supplémentaires (total : 40 essais max)
-        
-        if (extraCandidates.length > 0) {
-          const extraEnriched = await Promise.all(extraCandidates.map(async(p)=>{
-            const[placeName,elev]=await Promise.all([reverseGeocode(p.lat,p.lon,lang),fetchElevation(p.lat,p.lon)]);
-            const terrain=inferTerrain(elev,lang);
-            return{...p,placeName:placeName||null,terrain,hasRealName:!!placeName};
-          }));
-          
-          // Ajouter les nouveaux résultats valides au pool de déduplication
-          for (const r of extraEnriched) {
-            if (r.hasRealName) {
-              const coordKey=`${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
-              const nameKey=(r.placeName||"").toLowerCase().trim();
-              const dedupKey=`${nameKey}|${coordKey}`;
-              const existing=seenKeys.get(dedupKey);
-              if (!existing || r.score > existing.score) {
-                seenKeys.set(dedupKey, r);
-              }
-            }
+      // Helper : déduplication + tri + top 10
+      const computeFinalList = (allResults) => {
+        const accepted = allResults.filter(r => r.hasRealName);
+        const seen = new Map();
+        for (const r of accepted) {
+          const coordKey = `${r.lat.toFixed(2)}_${r.lon.toFixed(2)}`;
+          const nameKey = (r.placeName || "").toLowerCase().trim();
+          const dedupKey = `${nameKey}|${coordKey}`;
+          const existing = seen.get(dedupKey);
+          if (!existing || r.score > existing.score) {
+            seen.set(dedupKey, r);
           }
-          
-          // Recalculer le top final avec les nouveaux résultats
-          finalTop = Array.from(seenKeys.values())
-            .sort((a,b)=>b.score-a.score)
-            .slice(0,10);
         }
+        return Array.from(seen.values())
+          .sort((a, b) => b.score - a.score)
+          .slice(0, 10);
+      };
+
+      // ═══ PHASE 2 : VAGUE 1 — 8 candidats prioritaires (3-5s) ═══
+      // C'est CETTE phase qui détermine la perception de vitesse par l'utilisateur
+      const wave1Enriched = await Promise.all(wave1Candidates.map(enrichOne));
+      const wave1Final = computeFinalList(wave1Enriched);
+      
+      // 🚀 AFFICHAGE PROGRESSIF : on montre les résultats de la vague 1 IMMÉDIATEMENT
+      // L'utilisateur voit déjà du contenu, le loading visuel s'arrête ici
+      clearInterval(iv);
+      setResults(wave1Final);
+      setLoading(false);
+      
+      console.log(`[Aeria V4] Vague 1 affichée en ~3-5s : ${wave1Final.length} destinations (${wave1Enriched.filter(r=>r.hasRealName).length}/${wave1Candidates.length} avec nom)`);
+
+      // ═══ PHASE 3 : VAGUE 2 — 12 candidats supplémentaires en ARRIÈRE-PLAN ═══
+      // L'utilisateur peut déjà interagir avec les résultats vague 1 pendant ce temps
+      // Si la vague 1 a déjà trouvé 10 destinations excellentes, on peut même skip
+      if (wave1Final.length < 10 && wave2Candidates.length > 0) {
+        const wave2Enriched = await Promise.all(wave2Candidates.map(enrichOne));
+        
+        // Fusionner les deux vagues et recalculer le top 10
+        const allEnriched = [...wave1Enriched, ...wave2Enriched];
+        const finalCombined = computeFinalList(allEnriched);
+        
+        // 🚀 MISE À JOUR PROGRESSIVE : on enrichit la liste sans la bloquer
+        // Si la vague 2 a apporté des destinations plus pertinentes, elles apparaissent
+        setResults(finalCombined);
+        
+        console.log(`[Aeria V4] Vague 2 fusionnée : ${finalCombined.length} destinations finales (${allEnriched.filter(r=>r.hasRealName).length}/${allEnriched.length} avec nom)`);
       }
-
-      // 🩺 Log de diagnostic V3 (visible dans la console Chrome F12)
-      console.log(`[Aeria V3] r=${radius}km : ${candidates.length} candidats météo, ${topCandidates.length} essayés (diversifiés), ${acceptedResults.length} avec vrai nom, ${finalTop.length} finales`);
-
-      clearInterval(iv);setResults(finalTop);setLoading(false);
     }catch(e){
       console.error("[Aeria] Search error:",e);
       clearInterval(iv);setError(L.error_msg);setLoading(false);
