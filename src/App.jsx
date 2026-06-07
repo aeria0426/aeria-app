@@ -916,11 +916,17 @@ export default function App() {
       }
 
       // Helper : enrichir un candidat avec son nom (Photon) et son terrain (élévation)
+      // 🎯 V5 FILTRE MER : on teste l'élévation EN PREMIER. Si le point est en mer
+      // (élévation < 0 m), on n'appelle PAS reverseGeocode (qui rame en mer et
+      // causait les 77s sur les grands rayons). Le point est écarté immédiatement.
       const enrichOne = async (p) => {
-        const [placeName, elev] = await Promise.all([
-          reverseGeocode(p.lat, p.lon, lang),
-          fetchElevation(p.lat, p.lon)
-        ]);
+        const elev = await fetchElevation(p.lat, p.lon);
+        // Point en mer → pas de géocodage, on l'écarte tout de suite
+        if (elev < 0) {
+          return { ...p, placeName: null, terrain: inferTerrain(elev, lang), hasRealName: false };
+        }
+        // Point terrestre → on cherche son nom normalement
+        const placeName = await reverseGeocode(p.lat, p.lon, lang);
         const terrain = inferTerrain(elev, lang);
         return { ...p, placeName: placeName || null, terrain, hasRealName: !!placeName };
       };
